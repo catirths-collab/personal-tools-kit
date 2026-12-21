@@ -156,7 +156,7 @@ function download(content,name,type='application/octet-stream'){
 function parseCSV(s,sep){
  s=s.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n')
  if(!sep){
-  let line=s.split('\n').find(x=>/[,;\t|]/.test(x))||''
+  let line=s.split('\n').slice(0,50).map(x=>x.replace(/"[^"]*"/g,'')).sort((a,b)=>b.split(/[,;\t|]/).length-a.split(/[,;\t|]/).length)[0]||''
   let unquoted=line.replace(/"[^"]*"/g,'')
   sep=[',','\t',';','|'].sort((a,b)=>unquoted.split(b).length-unquoted.split(a).length)[0]
  }
@@ -257,7 +257,7 @@ async function ocr(image){
  }
  return (await ocrWorker.recognize(image)).data.text
 }
-async function extract(f,force=false){
+async function extract(f,force=false,layout=[]){
  const e=ext(f)
  if(e==='txt')return [await f.text()]
  if(e==='docx'){
@@ -267,7 +267,7 @@ async function extract(f,force=false){
  if(['png','jpg','jpeg','webp'].includes(e))return [await ocr(f)]
  need(e==='pdf','Use a PDF, image or text document.')
  if(!reader){reader=await import(blobURL([bytes('pdfjs')]));reader.GlobalWorkerOptions.workerSrc=blobURL([bytes('pdfworker')])}
- const task=reader.getDocument({data:new Uint8Array(await f.arrayBuffer()),isEvalSupported:false,useSystemFonts:true,disableFontFace:true,stopAtErrors:true})
+ const task=reader.getDocument({password:$('#pdfpass')?.value||undefined,data:new Uint8Array(await f.arrayBuffer()),isEvalSupported:false,useSystemFonts:true,disableFontFace:true,stopAtErrors:true})
  let pages=[]
  try{
  const doc=await task.promise;need(doc.numPages<=100,'Split the PDF into batches of 100 pages or fewer.')
@@ -289,10 +289,10 @@ async function extract(f,force=false){
    canvas.width=view.width;canvas.height=view.height
    await page.render({canvasContext:canvas.getContext('2d'),viewport:view}).promise;s=await ocr(canvas)
   }
-  pages.push(s);page.cleanup()
+  layout.push(lines);pages.push(s);page.cleanup()
  }
  return pages
- }finally{await task.destroy()}
+  }catch(e){if(e.name==='PasswordException')throw Error('PDF is locked. Enter the correct PDF password below the file and retry.');throw e}finally{await task.destroy()}
 }
 
 const groups=['All tools','Banking','Invoices','GST','TDS','Tally','Corporate','Documents']
@@ -308,9 +308,9 @@ const dataTds=[['AHMA12345B','194J','04-04-2026',12000,1200],['MUMB45678B','194C
 const demoInv='TAX INVOICE\nRiver Paper Co.\nGSTIN: '+demoGST+'\nInvoice No: RP-120\nDate: 06-04-2026\nBuyer: West Stationery\nGSTIN: '+demo2+'\nTaxable Value: 10,000.00\nIGST: 1,800.00\nGrand Total: 11,800.00'
 const book=(n,f)=>input(n,sheet,f), invoice=input('Invoice files',doc,null,true)
 const tools=[
- [1,'Landmark','Bank statement to Excel','Extract transactions and check running balances.',[input('Bank statement',sheet+','+doc,bank)],'Use dated rows. In PDFs, the last amount is treated as balance and the previous one as transaction. Unclear directions stay blank. Compare every line with the source.',[dataBank]],
- [1,'CreditCard','Credit card to Excel','Separate card purchases, payments and refunds.',[input('Credit card statement',sheet+','+doc,card)],'For PDF or text, the last amount on a dated line is the transaction. Unmarked amounts default to debit for review. Check refunds and payments.',[[['01-04-2026','Subscription',999,0],['07-04-2026','Payment received',0,999]]]],
- [5,'ArrowLeftRight','Statement to Tally','Turn bank or card rows into Tally XML vouchers.',[book('Categorised statement',ledger)],'Use one debit or credit per row. Debit on the statement credits the bank or card ledger. Enter an existing counter ledger for every row. Check voucher types and signs in a test company.',[dataBank.map((r,i)=>[...r.slice(0,4),['Rent','West Stationery','Bank Charges'][i]])]],
+ [1,'Landmark','Bank statement to Excel','Extract transactions and check running balances.',[input('Bank statement',sheet+','+doc,[...bank,'Amount','Direction'])],'Upload PDF, XLSX or CSV. Supports Kotak-style Dr/Cr amounts and separate debit and credit columns. Check the opening balance and review flagged rows before Tally export. Save legacy XLS as XLSX first.',[dataBank]],
+ [1,'CreditCard','Credit card to Excel','Separate card purchases, payments and refunds.',[input('Credit card statement',sheet+','+doc,[...card,'Balance','Amount','Direction'])],'For PDF or text, the last amount on a dated line is the transaction. Unmarked amounts default to debit for review. Check refunds and payments.',[[['01-04-2026','Subscription',999,0],['07-04-2026','Payment received',0,999]]]],
+ [5,'ArrowLeftRight','Statement to Tally','Turn bank or card rows into Tally XML vouchers.',[input('Bank statement or categorised sheet',sheet+','+doc,ledger)],'Raw bank files open in Bank statement to Excel. Process the file, then choose Prepare Tally XML. For a categorised sheet use one debit or credit per row. Debit on the statement credits the bank or card ledger. Enter an existing counter ledger for every row. Check voucher types and signs in a test company.',[dataBank.map((r,i)=>[...r.slice(0,4),['Rent','West Stationery','Bank Charges'][i]])]],
  [2,'FileOutput','Sales invoices to Excel','Read invoice totals and buyer GSTINs with OCR.',[invoice],'Use one English invoice per file. The second distinct GSTIN is suggested as buyer. Check blank fields and all OCR values against the original.',[demoInv]],
  [2,'ScanLine','Purchase invoices to Excel','Capture supplier details and GST from bills.',[invoice],'Use one English invoice per file. The first GSTIN is suggested as supplier. Verify every extraction. Missing values stay blank.',[demoInv]],
  [3,'CheckCheck','GST reconciliation','Match your purchase register against GSTR-2B.',[book('Purchase register',gst),book('GSTR-2B · B2B',gst)],'Select one B2B invoice per row for the same period. Matches use GSTIN and invoice number, ignoring case and outer spaces. Dates and individual tax heads are compared separately. Repeats require review. No ITC eligibility assessment.',[reg,[reg[0],[demo2,'BK-102','09-04-2026',5100,0,459,459,0],[demo2,'BK-104','15-04-2026',2000,0,180,180,0]]]],
@@ -337,8 +337,15 @@ const aliases={
  TAN:['tanofdeductor','deductortan','tanofdeductorcollector'],Section:['sectioncode','tdssection'],TDS:['taxdeducted','tdsamount','taxdeductedatsource','totaltaxdeducted','tdsreceivable'], 'Amount paid':['amountpaidcredited','amountcredited','grossamount','amountpaidcreditedrs','amount'],
  'Place of supply':['pos'],'Invoice value':['invoiceamount','totalinvoicevalue','val'],'Rate':['ratepercent','taxrate','gstrate','rt'],'Counter ledger':['partyledger','counterledgername'],'Ledger name':['name'],'Parent group':['parent','group']
 }
+aliases.Amount=['transactionamount','txnamount','withdrawaldrdepositcr','withdrawalsdrdepositscr','withdrawaldeposit','debitcredit','amountdrcr','drcramount','amountinr']
+aliases.Direction=['drcr','crdr','transactiontype','debitcreditindicator','type','drcrindicator']
+aliases.Debit.push('withdrawaldr','withdrawalsdr','debitdr','debitamountdr')
+aliases.Credit.push('depositcr','depositscr','creditcr','creditamountcr')
+aliases.Balance.push('balancecrdr','balancedrcr','balanceaftertransaction')
+aliases.Date.push('transactiondatetime','txndatetime','trndate')
+aliases.Description.push('transactionremarks','transactionparticulars','narrationremarks')
 const match=(f,s)=>[norm(f),...(aliases[f]||[])].includes(norm(s).replace(/(?:inr|rs)$/,''))
-const optional=f=>['Balance','Cess','Narration'].includes(f)||(current.id===11&&f==='GSTIN')
+const optional=f=>(current.id<2&&['Amount','Direction','Debit','Credit'].includes(f))||['Balance','Cess','Narration'].includes(f)||(current.id===11&&f==='GSTIN')
 function money(x){
  if(typeof x==='number')return Number.isFinite(x)&&Math.abs(x)<1e13&&Math.abs(x*100-Math.round(x*100))<1e-5?Math.round(x*100)/100:null
  let s=txt(x).replace(/^(?:₹|INR|Rs\.?)\s*/i,'').replace(/\s*(?:dr|cr)\.?$/i,'').trim().replace(/^\((.+)\)$/,'-$1')
@@ -347,7 +354,7 @@ function money(x){
 }
 const cents=x=>Math.round(x*100),delta=(a,b)=>(cents(a)-cents(b))/100
 function dateval(s){
- let a=txt(s).split(/[-/. ]+/);if(a.length!==3||!a.every(Boolean))return ''
+ let a=txt(s).replace(/[T ]\d{1,2}:\d\d(?::\d\d)?(?:\s*[ap]m)?$/i,'').split(/[-/. ]+/);if(a.length!==3||!a.every(Boolean))return ''
  if(a[0].length===4)a.reverse()
  if(!/^\d{1,2}$/.test(a[0])||!/^([a-z]{3,9}|\d{1,2})$/i.test(a[1]))return ''
  if(/^[A-Za-z]/.test(a[1]))a[1]=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(a[1].slice(0,3).toLowerCase())+1
@@ -445,6 +452,7 @@ function tally(id,rows,account){
   }
   let [date,type,num,dr,cr,amt,note]=v.map(txt)
   if(id===2){
+   check(account,'Enter the exact bank or card ledger name.');check(txt(v[4]),'Assign the counter ledger.');
    let debit=txt(v[2])?money(v[2]):0,credit=txt(v[3])?money(v[3]):0
    check(debit!==null&&credit!==null&&debit>=0&&credit>=0&&!!debit!==!!credit,'Use exactly one positive debit or credit.')
    type=debit?'Payment':'Receipt';num='';note=txt(v[1]);dr=debit?txt(v[4]):account;cr=debit?account:txt(v[4]);amt=debit||credit
@@ -459,47 +467,150 @@ function tally(id,rows,account){
  let report=id===11?'All Masters':'Vouchers'
  return result(report,view,{attachment:[id===11?'Masters.xml':'Vouchers.xml',xmlStart+'<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>'+report+'</REPORTNAME></REQUESTDESC><REQUESTDATA>'+body+'</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>'],notice:'Draft XML. Verify ledger names, dates and signs in a Tally test company. Re-importing may duplicate entries.'})
 }
-async function statement(id,src,force){
- const isBank=!id,head=[...isBank?bank:card,'Review','Source row','Original text'],rows=[head],raw=[['Source row','Text']]
- let prev=null
- function add(d,desc,db,cr,bal,line,original='',flag=[]){
-  const date=dateval(d)
-  if(!date)flag.push('Date')
-  if(!(db>0||cr>0)||db<0||cr<0||(db>0&&cr>0))flag.push('Direction or amount')
-  if(isBank&&bal!==null&&prev!==null&&db!==null&&cr!==null&&cents(prev)+cents(cr)-cents(db)!==cents(bal))flag.push('Balance difference')
-  if(isBank&&bal==null)flag.push('Balance missing')
+const tagRE=/\s*\(?\s*(cr|dr|credit|debit)\.?\s*\)?\s*$/i
+const kind=s=>/^(dr|d|debit|withdrawal)$/i.test(txt(s))?'DR':/^(cr|c|credit|deposit)$/i.test(txt(s))?'CR':''
+const bankNum=s=>money(txt(s).replace(tagRE,'').replace(/\s+(?=[\d.,])/g,''))
+function balanceNum(s){
+ let n=bankNum(s);return n==null?null:kind(txt(s).match(tagRE)?.[1])==='DR'?-Math.abs(n):n
+}
+const dateStart=/^\s*(?:\d{1,6}[.)]?\s+)?(\d{1,4}[-/. ]+(?:\d{1,2}|[a-z]{3,9})[-/. ]+\d{2,4})\b/i
+const tokens=s=>[...s.matchAll(/(?:^|[\s₹:])([+-]?\d[\d,]*\.\d{2})(?:\s*\(?\s*(cr|dr|credit|debit)\b\.?\s*\)?)?(?!\d)/gi)]
+function reconcileBank(out){
+ const rows=out.tables[0].rows.slice(1)
+ let prev=out.opening,db=0,cr=0,issues=0,verified=0
+ const seen=new Set()
+ for(const r of rows){
+  const [d,desc,b,c,a]=r, flags=[]
+  const debit=txt(b)?money(b):0,credit=txt(c)?money(c):0,bal=balanceNum(a)
+  const ok=debit!=null&&credit!=null&&debit>=0&&credit>=0&&!!debit!==!!credit
+  if(!dateval(d))flags.push('Invalid date')
+  if(!ok)flags.push('Check debit / credit')
+  if(!txt(desc))flags.push('Missing narration')
+  if(txt(a)&&bal==null)flags.push('Invalid balance')
+  if(ok){
+   db+=cents(debit);cr+=cents(credit)
+   if(prev!=null&&bal!=null){
+    if(cents(prev)+cents(credit)-cents(debit)!==cents(bal))flags.push('Balance difference')
+    else verified++
+   }
+  }
+  let key=JSON.stringify(r.slice(0,5))
+  if(seen.has(key))flags.push('Possible duplicate')
+  seen.add(key)
+  if(flags.length)issues++
+  r[5]=flags.join(' · ')||(bal==null?'Balance missing':prev==null?'Check starting balance':'Balance OK')
   prev=bal
-  rows.push([date||d,desc,db??'',cr??'',...(isBank?[bal??'']:[]),flag.join(' · ')||'Check source',line,original])
+ }
+ if(out.reported!=null&&out.reported!==prev){issues++;rows.at(-1)[5]='Closing balance differs from summary'}
+ out.issues=issues
+ out.tables[1]=table('Checks',[['Control','Result'],['Transactions',rows.length],['Opening balance',out.opening??'Unknown'],['Debits',db/100],['Credits',cr/100],['Last balance',prev??'Unknown'],['Statement closing balance',out.reported??'Not supplied'],['Balance checks passed',verified],['Rows needing correction',issues],['Unassigned lines or serial gaps',out.unassigned]])
+ out.notice=rows.length+' transactions · '+verified+' balances verified · '+issues+' rows flagged · '+out.unassigned+' unassigned lines or serial gaps. Compare source lines and totals before using this draft.'
+}
+async function bankRead(src,force,opening,order,cardMode=false){
+ const raw=[['Source row','Text']],entries=[]
+ let unassigned=0,reported=null,summary=false,sequence=null
+ function record(d,s,b,c,a,line,original,amt=null,dir=''){
+  const n=balanceNum(a)
+  if(/^(opening balance|brought forward|balance b\/f|b\/f)\b/i.test(txt(s))){opening??=n;return}
+  entries.push({date:dateval(d)||d,desc:txt(s).replace(/\s+/g," "),db:b,cr:c,bal:n??a,line,original,amt,dir})
  }
  if(Array.isArray(src)){
-  for(const {line,v} of src){
-   let [d,s,b,c,a]=v,db=txt(b)?money(b):0,cr=txt(c)?money(c):0
-   add(d,s,db,cr,money(a),line,v.join(' | '),db===null||cr===null?['Invalid amount']:[])
+  for(const {v,line,original} of src){
+   let [d,s,b,c,a,x,side]=v
+   raw.push([line,original||v.join(' | ')])
+   if(!txt(d)&&!txt(b)&&!txt(c)&&!txt(x)&&!txt(a)&&entries.length&&txt(s)){
+    entries.at(-1).desc+=' '+txt(s);continue
+   }
+   if(!txt(d)&&/^(?:grand total|total|closing balance|statement summary)\b/i.test(txt(s)))continue
+   let num=y=>!txt(y)||/^[-–—]$/.test(txt(y))?0:bankNum(y)??y
+   let dir=kind(side)||kind(txt(x).match(tagRE)?.[1])
+   if(!dir&&/^[-+(]/.test(txt(x)))dir=txt(x)[0]==='+'?'CR':'DR'
+   record(d,s,num(b),num(c),cardMode?'':a,line,original||v.join(' | '),txt(x)?bankNum(x):null,dir)
   }
  }else{
-  let n=0
-  for(let page of await extract(src,force))for(let s of page.split(/\n/)){
-   n++;if(!txt(s))continue;raw.push([n,s])
-   const dm=s.match(/^\s*(\d{1,4}[-/. ](?:\d{1,2}|[a-z]{3,9})[-/. ]\d{2,4})\b/i);if(!dm)continue
-   let rest=s.slice(dm[0].length),a=[...rest.matchAll(/(?:^|\s|₹)([-+]?\d[\d,]*\.\d{2})(?:\s*(CR|DR))?\b/gi)]
-   let p=a.at(isBank?-2:-1),b=isBank&&a.length>1?money(a.at(-1)?.[1]):null
-   let first=p
-   if(isBank&&a.length===3&&money(p[1])===0&&money(a[0][1])>0){first=p=a[0]}
-   if(cap(a.at(-1)?.[2])==='DR'&&isBank&&b!=null)b=-Math.abs(b)
-   let amt=money(p?.[1]),dir=cap(p?.[2]),reason=['Verify extraction']
-   if(isBank&&a.length===3&&!dir&&(money(a[0][1])===0)!==(money(a[1][1])===0)){
-    first=a[0];dir=money(a[0][1])===0?'CR':'DR';reason.push('Assumed debit then credit')
+  let n=0,cur=null,header=null
+  function flush(){
+   if(!cur)return
+   let {d,parts,line,original,pos}=cur
+   let s=parts.join(' ').trim(),a=tokens(s),p=a[cardMode?a.length-1:a.length-2],bal=cardMode?'':a.length>1?a.at(-1)[0].replace(/^[₹: ]+/,''):''
+   let dir=kind(p?.[2]),amt=p?money(p[1]):null,first=p
+   if(!cardMode&&a.length===3&&!dir&&((money(a[0][1])===0)!==(money(a[1][1])===0))){
+    first=a[0];dir=money(a[0][1])===0?'CR':'DR';amt=money(a[dir==='CR'?1:0][1])
    }
-   if(amt!=null&&isBank&&prev!=null&&b!=null&&Math.abs(delta(b,prev))===Math.abs(amt)&&!dir)dir=b>prev?'CR':'DR'
-   if(!isBank&&!dir){dir=amt<0||/refund|payment received|cashback/i.test(rest)?'CR':'DR';reason.push('Assumed '+dir)}
-   if(isBank&&!dir&&amt<0)dir='DR'
-   if(!p||amt==null||!dir)reason.push('Check amount '+(p?.[1]||a[0]?.[1]||''))
-   add(dm[1],txt(rest.slice(0,first?.index)),dir&&amt!=null?(dir==='DR'?Math.abs(amt):0):null,dir&&amt!=null?(dir==='CR'?Math.abs(amt):0):null,b,n,s,reason)
+   if(!dir&&amt!=null&&/^[+-]/.test(p[1]))dir=amt<0?'DR':'CR'
+   if(!dir&&amt!=null&&pos&&!cardMode&&entries.length===0&&opening==null&&order!=='reverse')dir=pos
+   if(!dir&&cardMode&&amt!=null)dir=/refund|payment received|cashback/i.test(s)?'CR':'DR'
+   let desc=first?txt(s.slice(0,first.index)+' '+s.slice(a.at(-1).index+a.at(-1)[0].length)):s
+   const ref=desc.match(/\b(?:UPI|IMPS|NEFT|RTGS)-[A-Z0-9]{6,}\b/i)?.[0]||''
+   if(ref)desc=desc.replace(ref,'').replace(/\s+\//g,'/').replace(/\s+/g,' ').trim()
+   record(d,desc,'','',bal,line,original.join(' | '),amt,dir)
+   if(entries.length)entries.at(-1).ref=ref
+   cur=null
   }
+  let layout=[]
+  const pages=await extract(src,force,layout)
+  for(let j=0;j<pages.length;j++){
+   let lines=pages[j].split('\n')
+   for(let k=0;k<lines.length;k++){
+    const s=txt(lines[k]).replace(/\u2212/g,'-').replace(/(\d)\s+\.\s*(\d\d)\b/g,'$1.$2')
+    n++;if(!s)continue
+    raw.push([n,s])
+    if(/^statement generated on\b/i.test(s)){flush();continue}
+    if(/^account summary$/i.test(s)){flush();summary=true;continue}
+    if(summary&&/^savings account\s*\(SA\)/i.test(s)&&tokens(s).length===2){
+     opening??=balanceNum(tokens(s)[0][0]);reported=balanceNum(tokens(s)[1][0]);continue
+    }
+    if(/^end of statement\b/i.test(s)){flush();break}
+    if(/^\d{1,2}[-/. ]+[a-z\d]{1,9}[-/. ]+\d{2,4}\s*[-–—]\s*\d{1,2}[-/. ]+[a-z\d]{1,9}[-/. ]+\d{2,4}$/i.test(s))continue
+    const words=layout[j]?.[k]?.words||[]
+    if(/\b(?:date|particulars|description|narration)\b/i.test(s)&&/\b(?:balance|withdrawal|debit|deposit|credit)\b/i.test(s)&&!dateStart.test(s)){
+     let db=words.find(w=>/^(withdrawals?|debit)\b/i.test(txt(w.s))),cr=words.find(w=>/^(deposits?|credit)\b/i.test(txt(w.s)))
+     header=db&&cr&&Math.abs(db.x-cr.x)>25?[db.x,cr.x]:null;continue
+    }
+    const m=s.match(dateStart)
+    let rest=(m?txt(s.slice(m[0].length)):s).replace(/^(?:-\s*)+(?=opening balance)/i,'')
+    if(/^(?:opening balance|balance b\/f|brought forward|b\/f)\b/i.test(rest)){
+     flush();opening??=balanceNum(tokens(rest).at(-1)?.[0]);continue
+    }
+    if(/^(?:closing balance|statement summary|grand total|total (?:withdrawals|debits)|end of statement)\b/i.test(rest)&&!m){flush();continue}
+    if(!m&&/^(page\s*\d|kotak mahindra|account (?:number|statement|no)|statement period|generated on|this is a computer|branch address|sl\.? no|sr\.? no)/i.test(s))continue
+    if(m){flush();const serial=s.slice(0,m[0].length-m[1].length).match(/^\d+/)
+     if(serial){if(sequence!==null&&+serial[0]!==sequence+1)unassigned++;sequence=+serial[0]}
+     cur={d:m[1],line:n,parts:[],original:[],pos:''}}
+    if(!cur){if(tokens(s).length&&!summary)unassigned++;continue}
+    if(!m&&tokens(rest).length&&tokens(cur.parts.join(' ')).length>=(cardMode?1:2)){flush();unassigned++;continue}
+    if(header&&!cardMode){
+     const cols=words.filter(w=>tokens(txt(w.s)).length===1)
+     if(cols.length===2){
+      const [l,r]=header.map(x=>Math.abs(cols[0].x-x))
+      if(Math.min(l,r)<Math.abs(header[0]-header[1])*.52)cur.pos=l<r?'DR':'CR'
+     }
+    }
+    cur.parts.push(rest);cur.original.push(s)
+   }
+  }
+  flush()
  }
- if(raw.length>1&&rows.length===1)return result('Source lines',raw,{notice:'No dated transactions found. Review extracted text and use the spreadsheet template.'})
- need(rows.length>1,'No transactions found. Try OCR or the template.')
- return {tables:[table('Transactions',rows),...(raw.length>1?[table('Source lines',raw)]:[])],notice:'Compare transaction count, opening and closing balances with the statement. PDF extraction can skip lines. Check the original before using the figures.',edit:true}
+ if(!entries.length&&raw.length>1)return result('Source lines',raw,{notice:'No dated transactions found. Inspect the source lines or retry with OCR. This is not a converted statement.'})
+ need(entries.length,'No transactions found. Check the file or try OCR.')
+ const key=r=>dateval(r.date).split('-').reverse().join('')
+ const dates=entries.map(key).filter(Boolean)
+ if(order==='reverse'||(order==='auto'&&dates[0]>dates.at(-1)))entries.reverse()
+ let prev=opening
+ const rows=[[...(cardMode?card:bank),'Review','Source row','Original text','Reference']]
+ for(const e of entries){
+  let {date,desc,db,cr,bal,line,original,amt,dir}=e
+  if(amt!=null&&!db&&!cr){
+   amt=Math.abs(amt)
+   if(!dir&&prev!=null&&balanceNum(bal)!=null&&Math.abs(cents(balanceNum(bal))-cents(prev))===cents(amt))dir=balanceNum(bal)>prev?'CR':'DR'
+   if(dir){db=dir==='DR'?amt:0;cr=dir==='CR'?amt:0}else{db='';cr='';desc+=' [amount '+amt.toFixed(2)+' • verify side]'}
+  }
+  rows.push([date,desc,db,cr,...(cardMode?[]:[bal]),cardMode?'Verify direction':'',line,original,e.ref||''])
+  prev=balanceNum(bal)
+ }
+ const out={tables:[table('Transactions',rows),...(cardMode?[]:[null]),table('Source lines',raw)],opening,reported,unassigned,edit:true,notice:'Verify every card transaction and refund against the statement.'}
+ if(!cardMode)reconcileBank(out)
+ return out
 }
 async function invoices(id,files,force){
  let rows=[['File','Invoice number','Date',id===3?'Buyer GSTIN':'Supplier GSTIN',...taxes,'Total','Review']],raw=[['File','Page','Text']]
@@ -584,7 +695,7 @@ function nav(){
  $('nav').innerHTML=groups.map((g,i)=>(i===1?'<small>Categories</small>':'')+'<button data-action="cat'+i+'" class="'+(i===(current?.g||group)?'active':'')+'">'+icon(groupIcons[i],19)+g+'<em>'+tools.filter(t=>!i||t.g===i).length+'</em></button>').join('')
  $('.foot').innerHTML=btn('Quick guide','BookOpenCheck','guide','plain')+'<div class="local">'+icon('ShieldCheck',21)+'<div><b>Local processing</b><p>Files stay on this device</p></div></div>'
 }
-$('header').innerHTML=btn('','Menu','menu','mobile plain')+'<div class="search">'+icon('Search',19)+'<input type="search" id="query" aria-label="Search tools" placeholder="Search by tool, task or file type…"><kbd>Ctrl K</kbd></div><div class="edition">'+icon('MonitorCheck',17)+'Browser edition</div>'
+$('header').innerHTML=btn('','Menu','menu','mobile plain')+'<div class="search">'+icon('Search',19)+'<input type="search" id="query" aria-label="Search tools" placeholder="Search by tool, task or file type…"><kbd>Ctrl K</kbd></div><div class="edition">'+icon('MonitorCheck',17)+'Browser edition · 1.1</div>'
 function home(g=0,preserve=false){
  if(busy)return
  group=g;current=null;output=null;sources=[];example=false;if(!preserve){query='';$('#query').value=''}
@@ -611,7 +722,8 @@ function show(id){
  if(id===9)controls=companyFields.map((f,i)=>field(f,'co'+i,i>1&&i<5?'DD-MM-YYYY':i>=5?'₹':'')).join('')+'<details class="wide"><summary>Optional Word template</summary><p>Type the tags you need as plain text in a trusted DOCX, then select it below.</p><code>'+companyFields.map(f=>'{{'+norm(f)+'}}').join(' ')+'</code><input aria-label="Word template" type=file id=template accept=".docx"></details>'
  if(id===14)controls=field('Pages to keep','range','All pages, or 1,3-5')
  if(id===12)controls=label('Orientation','<select id="orientation"><option>Landscape</option><option>Portrait</option></select>')
- if([0,1,3,4,13].includes(id))controls='<label class="check"><input type=checkbox id="force">Force English OCR for PDF pages</label>'
+ if([0,1,3,4,13].includes(id))controls='<label><span>PDF password (if locked, local only)</span><input type=password id=pdfpass autocomplete=off></label>'+'<label class="check"><input type=checkbox id="force">Force English OCR for PDF pages</label>'
+ if(id<2)controls+=(id===0?field('Opening balance (optional)','opening','e.g. 25000.00'):'')+label('Statement order','<select id="order"><option value="auto">Detect from dates</option><option value="forward">Oldest first</option><option value="reverse">Newest first</option></select>')
  main.innerHTML='<div class="crumb">'+btn('All tools','ArrowLeft','back','plain')+icon('ChevronRight',15)+groups[t.g]+'</div><div class="title">'+badge(t)+'<div><h1>'+esc(t.title)+'</h1><p>'+esc(t.desc)+'</p></div></div><section class="panel"><div class="bar"><h2>'+(id===9?'Company details':'Source files')+'</h2>'+btn('Use sample','CirclePlay','sample','plain purple')+'</div><p class="hint">'+esc(t.hint)+'</p><div class="sources">'+t.inputs.map((v,i)=>'<div class="source"><b>'+esc(v.name)+'</b><label class="drop" id="drop'+i+'"><input type=file data-file="'+i+'" accept="'+v.accept+'" '+(v.multi?'multiple':'')+'>'+icon('CloudUpload',26)+'<strong>Choose '+(v.multi?'files':'a file')+' or drop here</strong><span>'+v.accept.replaceAll('.','').toUpperCase().split(',').join(' · ')+'</span></label><div id="info'+i+'"></div>'+(v.fields?btn('Template CSV','Download','template'+i,'link'):'')+'</div>').join('')+'</div><div class="controls">'+controls+'</div><div class="actions">'+btn([5,7].includes(id)?'Reconcile':id===9?'Prepare worksheet':id===14?'Prepare PDF':id===12?'Preview pages':'Process files','Play','run','btn primary')+btn('Reset','RotateCcw','reset','plain')+'<p id="status" role="status"></p></div></section><div id="results"></div>'
  $$('.drop').forEach((el,i)=>{
   el.ondragover=e=>{e.preventDefault();el.classList.add('over')};el.ondragleave=()=>el.classList.remove('over')
@@ -627,6 +739,9 @@ function lock(b){
 }
 function fail(e){progress(e.message||String(e),true);console.error(e)}
 async function load(i,files,demo=false){
+ if(current.id===2&&!demo&&files.length===1&&doc.split(',').includes('.'+ext(files[0]))){
+  show(0);await load(0,files);if(sources[0])progress('Process this bank file, then select Prepare Tally XML.');return
+ }
  clearResult()
  if(!demo&&example){show(current.id);progress('Sample cleared. Select your source files.')}
  let t=current,v=t.inputs[i],el=$('#info'+i);el.innerHTML='';sources[i]=null
@@ -638,7 +753,15 @@ async function load(i,files,demo=false){
   let src={files};sources[i]=src
   el.innerHTML='<div class="chosen">'+files.map(f=>'<div>'+icon('FileCheck2',16)+esc(f.name)+'</div>').join('')+'</div>'
   if(['xlsx','csv','tsv'].includes(ext(files[0]))&&t.id!==8){
-   let book=await workbook(files[0]);src.book=book;let selected=t.id===5&&i===1?Math.max(0,book.names.findIndex(n=>/^b2b$/i.test(txt(n)))):0
+   let book=await workbook(files[0]);
+   if(t.id===0&&book.names.includes('Source lines')&&book.names[0]==='Transactions'&&!book.names.includes('Checks')){
+    const lines=await book.read(book.names.indexOf('Source lines'))
+    if(lines[0]?.[1]==='Text'&&lines.slice(1).some(r=>/^#\s*Date.*Withdrawal.*Deposit.*Balance/i.test(txt(r[1])))){
+     src.files=[new File([lines.slice(1).map(r=>r[1]||'').join('\n')],'Recovered.txt')]
+     progress('Previous export detected. Process files to recover transactions from Source lines.');return
+    }
+   }
+   src.book=book;let selected=t.id===5&&i===1?Math.max(0,book.names.findIndex(n=>/^b2b$/i.test(txt(n)))):0
    el.innerHTML+='<div class="selectors">'+label('Worksheet','<select id="sheet'+i+'">'+book.names.map((n,j)=>opt(j,n,j===selected)).join('')+'</select>')+label('Header row','<input type=number min=1 id="head'+i+'">')+'</div><div id="map'+i+'"></div>'
    const set=async()=>{
     clearResult();src.grid=null;$('#map'+i).innerHTML=''
@@ -660,7 +783,7 @@ function mapping(i){
  const row=r[h]||[],names=Array.from({length:Math.max(row.length,(r[h-1]||[]).length)},(_,j)=>txt(row[j])||txt(r[h-1]?.[j])||col(j))
  let missing=0
  let form=fields.map((f,j)=>{
-  let k=names.findIndex(v=>match(f,v));if(k<0&&!optional(f))missing++
+  let k=names.findIndex(v=>norm(f)===norm(v));if(k<0)k=names.findIndex(v=>match(f,v)&&!(f==='Date'&&norm(v)==='valuedate'));if(k<0)k=names.findIndex(v=>match(f,v));if(k<0&&!optional(f))missing++
   return label(f+(optional(f)?' (optional)':''),'<select data-map="'+i+'">'+opt(-1,'Select column',k<0)+names.map((n,m)=>opt(m,col(m)+' · '+n,k===m)).join('')+'</select>')
  }).join('')
  el.innerHTML='<details '+(missing?'open':'')+'><summary>Check column mapping</summary><div class="map">'+form+'</div></details>'
@@ -673,8 +796,17 @@ function source(i){
  if(!spec.fields)return r.slice(h).filter(row=>row.some(x=>txt(x)))
  let ks=$$('[data-map="'+i+'"]').map(el=>Number(el.value)),unmapped=[]
  spec.fields.forEach((f,j)=>{need(ks[j]>=0||optional(f),'Map '+f+' in '+spec.name+'.');if(ks[j]<0)unmapped.push(f)})
+ if(current.id<2){
+  const filled=k=>k>=0&&r.slice(h+1).some(row=>txt(row[k])&&!/^[-–—]$/.test(txt(row[k])))
+  if(ks[5]>=0&&(ks[2]>=0||ks[3]>=0)){
+   if(!filled(ks[5]))ks[5]=-1
+   else if(!filled(ks[2])&&!filled(ks[3]))ks[2]=ks[3]=-1
+  }
+  need(ks[5]>=0||ks[2]>=0||ks[3]>=0,'Map Debit/Credit or a single Amount column.')
+  need(ks[5]<0||(ks[2]<0&&ks[3]<0),'Use the Amount column or the Debit/Credit columns, not both. Clear extra mappings.')
+ }
  let chosen=ks.filter(x=>x>=0);need(new Set(chosen).size===chosen.length,'One column is assigned twice in '+spec.name+'.')
- let a=r.slice(h+1).map((row,j)=>({line:h+j+2,v:ks.map(k=>row[k]??''),unmapped,filled:row.some(x=>txt(x))})).filter(o=>o.filled)
+ let a=r.slice(h+1).map((row,j)=>({line:h+j+2,v:ks.map(k=>row[k]??''),original:row.join(' | '),unmapped,filled:row.some(x=>txt(x))})).filter(o=>o.filled)
  need(a.length&&a.length<=50000,'Expected 1 to 50,000 rows after the header.');return a
 }
 async function sample(runNow=false){
@@ -687,7 +819,7 @@ async function sample(runNow=false){
   for(let i=1;i<=2;i++)pdf.addPage().drawText('Personal Tools Kit example - Page '+i,{x:48,y:760,size:20})
   await load(0,[new File([await pdf.save()],'Sample.pdf')],true)
  }else for(let [i,r] of t.samples.entries()){
-  let s=typeof r==='string'?r:csv(t.inputs[i].fields?[t.inputs[i].fields,...r]:r)
+  let s=typeof r==='string'?r:csv(t.inputs[i].fields?[id===0?bank:id===1?card:t.inputs[i].fields,...r]:r)
   await load(i,[new File([s],'Example-'+(i+1)+(typeof r==='string'?'.txt':'.csv'))],true)
  }
  progress('Sample data loaded.');if(runNow)await run()
@@ -696,8 +828,14 @@ const val=q=>txt($('#'+q)?.value)
 async function run(){
  clearResult();lock(true);progress('Processing on this device…')
  try{
+  if(current.id===2&&sources[0]?.book&&$$('[data-map]')[4]?.value==='-1'){
+   const files=sources[0].files;lock(false);show(0);await load(0,files);if(sources[0])progress('No counter ledger column. Process this statement first, then choose Prepare Tally XML.');return
+  }
   let id=current.id,args=current.inputs.map((_,i)=>source(i)),a=args[0],force=$('#force')?.checked
-  if(id<2)output=await statement(id,a,force)
+  if(id<2){
+   const start=balanceNum(val('opening'));need(!val('opening')||start!=null,'Check the opening balance.')
+   output=await bankRead(a,force,start,val('order'),id===1)
+  }
   else if([2,10,11].includes(id))output=tally(id,a,val('account'))
   else if([3,4].includes(id))output=await invoices(id,a,force)
   else if([5,7].includes(id))output=recon(args,id===5,money(val('tol')))
@@ -714,7 +852,7 @@ async function run(){
 }
 function results(){
  let r=output
- $('#results').innerHTML='<section class="panel result"><div class="bar"><h2>'+(example?'Sample results':'Results')+'</h2><div class="actions">'+(current.id<2&&r.edit?btn('Prepare Tally XML','ArrowRight','totally'):'')+(r.attachment?btn('Download '+r.attachment[0].split('.').pop().toUpperCase(),'Download','file','btn primary'):'')+(r.print?btn('Print / PDF','Printer','print','btn primary'):'')+(!r.only?btn('Excel','FileSpreadsheet','excel',r.attachment||r.print?'btn':'btn primary')+btn('CSV','Download','csv'):'')+'</div></div>'+(r.stats?'<div class="stats">'+Object.entries(r.stats).map(([k,n])=>'<div><b>'+n+'</b>'+esc(k)+'</div>').join('')+'</div>':'')+(r.notice?'<p class="hint">'+esc(r.notice)+'</p>':'')+'<div class="toolbar">'+(r.tables.length>1?label('Sheet','<select id="tab">'+r.tables.map((o,i)=>opt(i,o.name)).join('')+'</select>'):'')+(r.stats?label('Show','<select id="filter">'+opt('','All results')+Object.keys(r.stats).map((s,i)=>opt(i,s+' ('+r.stats[s]+')')).join('')+'</select>')+'<p>Exports include all rows.</p>':'')+(r.edit?'<p>Click a value to edit it. Review flags reflect the original input.</p>':'')+'</div><div id="preview"></div></section>'
+ $('#results').innerHTML='<section class="panel result"><div class="bar"><h2>'+(example?'Sample results':'Results')+'</h2><div class="actions">'+(current.id<2&&r.edit?btn('Prepare Tally XML','ArrowRight','totally'):'')+(r.attachment?btn('Download '+r.attachment[0].split('.').pop().toUpperCase(),'Download','file','btn primary'):'')+(r.print?btn('Print / PDF','Printer','print','btn primary'):'')+(!r.only?btn('Excel','FileSpreadsheet','excel',r.attachment||r.print?'btn':'btn primary')+btn('CSV','Download','csv'):'')+'</div></div>'+(r.stats?'<div class="stats">'+Object.entries(r.stats).map(([k,n])=>'<div><b>'+n+'</b>'+esc(k)+'</div>').join('')+'</div>':'')+(r.notice?'<p class="hint">'+esc(r.notice)+'</p>':'')+'<div class="toolbar">'+(r.tables.length>1?label('Sheet','<select id="tab">'+r.tables.map((o,i)=>opt(i,o.name)).join('')+'</select>'):'')+(r.stats?label('Show','<select id="filter">'+opt('','All results')+Object.keys(r.stats).map((s,i)=>opt(i,s+' ('+r.stats[s]+')')).join('')+'</select>')+'<p>Exports include all rows.</p>':'')+(r.edit?'<p>Click a value to edit it. Check the figures before export.</p>':'')+'</div><div id="preview"></div></section>'
  if($('#tab'))$('#tab').onchange=e=>{tab=+e.target.value;page=0;if($('#filter'))$('#filter').parentNode.hidden=!!tab;preview()}
  if($('#filter'))$('#filter').onchange=e=>{filter=e.target.value===''?'':Object.keys(r.stats)[+e.target.value];page=0;preview()}
  preview();$('#results').scrollIntoView({block:'start'})
@@ -722,17 +860,27 @@ function results(){
 function preview(){
  let rows=output.tables[tab].rows,data=rows.slice(1).filter(r=>!!tab||!filter||r[0]===filter),start=page*50
  const n=rows.reduce((a,b)=>Math.max(a,b.length),0)
- $('#preview').innerHTML='<div class="scroll"><table><thead><tr>'+Array.from({length:n},(_,i)=>'<th>'+esc(rows[0][i]??col(i))+'</th>').join('')+'</tr></thead><tbody>'+data.slice(start,start+50).map((r,j)=>'<tr>'+r.map((x,i)=>'<td class="'+(i===0&&output.stats?(x==='Matched'?'good':'review'):'')+'">'+(output.edit&&!tab&&i<r.length-(current.id<2?3:1)?'<input aria-label="'+esc(rows[0][i])+'" data-cell="'+(start+j+1)+','+i+'" value="'+esc(x)+'">':esc(x))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><div class="pager">'+(data.length?start+1:0)+'–'+Math.min(start+50,data.length)+' of '+data.length+' rows'+(page?btn('Previous','ChevronLeft','prev','plain'):'')+(start+50<data.length?btn('Next','ChevronRight','next','plain'):'')+'</div>'
- $$('[data-cell]').forEach(el=>el.oninput=()=>{let [j,i]=el.dataset.cell.split(',').map(Number);rows[j][i]=(i>=(current.id<2?2:4)?money(el.value):null)??el.value})
+ $('#preview').innerHTML='<div class="scroll"><table><thead><tr>'+Array.from({length:n},(_,i)=>'<th>'+esc(rows[0][i]??col(i))+'</th>').join('')+'</tr></thead><tbody>'+data.slice(start,start+50).map((r,j)=>'<tr>'+r.map((x,i)=>'<td class="'+(i===0&&output.stats?(x==='Matched'?'good':'review'):'')+'">'+(output.edit&&!tab&&i<r.length-(current.id<2?4:1)?'<input aria-label="'+esc(rows[0][i])+'" data-cell="'+(start+j+1)+','+i+'" value="'+esc(x)+'">':esc(x))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><div class="pager">'+(data.length?start+1:0)+'–'+Math.min(start+50,data.length)+' of '+data.length+' rows'+(page?btn('Previous','ChevronLeft','prev','plain'):'')+(start+50<data.length?btn('Next','ChevronRight','next','plain'):'')+'</div>'
+ $$('[data-cell]').forEach(el=>{el.onchange=()=>{if(current.id===0&&output){reconcileBank(output);$('#results .hint').textContent=output.notice;const rr=rows[+el.dataset.cell.split(',')[0]];el.closest('tr').cells[5].textContent=rr[5]}};el.oninput=()=>{let [j,i]=el.dataset.cell.split(',').map(Number);rows[j][i]=(i>=(current.id<2?2:4)?money(el.value):null)??el.value;if(current.id===0&&output)reconcileBank(output)}})
 }
 async function toTally(){
- const rows=output.tables[0].rows.slice(1).map(r=>[...r.slice(0,4),''])
+ if(current.id===0){
+  reconcileBank(output)
+  need(!output.issues,'Correct the flagged rows and check balances before preparing Tally XML.')
+  need(!output.unassigned,'Review unassigned amount lines. Correct the statement in Excel and re-import the clean sheet before Tally.')
+ }
+ for(const r of output.tables[0].rows.slice(1)){
+  const d=money(r[2]||0),c=money(r[3]||0)
+  need(dateval(r[0])&&d!=null&&c!=null&&d>=0&&c>=0&&!!d!==!!c,'Correct dates and amounts before assigning ledgers.')
+ }
+ const rows=output.tables[0].rows.slice(1).map(r=>[r[0],txt(r[1]+' '+r.at(-1)),r[2],r[3],''])
  const demo=example;show(2);example=demo
  await load(0,[new File([csv([ledger,...rows])],'Transactions.csv')],demo)
  $('#info0').insertAdjacentHTML('beforeend','<details open><summary>Assign counter ledgers</summary><div class="assign"></div></details>')
  const holder=$('.assign')
  holder.innerHTML=rows.map((r,i)=>label(r[0]+' · '+r[1]+' · '+(Number(r[2])?'Dr '+r[2]:'Cr '+r[3]),'<input data-ledger="'+i+'" placeholder="Exact Tally ledger name">')).join('')
  holder.oninput=e=>{sources[0].grid[1+Number(e.target.dataset.ledger)][4]=e.target.value}
+ holder.insertAdjacentHTML('beforebegin','<div class="controls">'+field('Narration contains','findText','e.g. BANK CHARGES')+field('Counter ledger','applyLedger','Exact Tally name')+btn('Fill matching blanks','CheckCheck','applyLedger')+'</div>')
  progress('Check each amount and assign the ledger names.')
 }
 function printResult(){
@@ -755,7 +903,7 @@ document.addEventListener('click',async e=>{
  cards()
  }else if(k.startsWith('cat'))home(i)
  else if(k.startsWith('tool'))show(i)
- else if(k.startsWith('template'))download(csv([current.inputs[i].fields]),'Personal Tools Kit-template.csv','text/csv')
+ else if(k.startsWith('template'))download(csv([current.id===0?bank:current.id===1?card:current.inputs[i].fields]),'Personal Tools Kit-template.csv','text/csv')
  else if(k==='menu')document.body.classList.toggle('open')
  else if(k==='back')home(group)
  else if(k==='grid'||k==='list'){layout=k;cards()}
@@ -764,6 +912,15 @@ document.addEventListener('click',async e=>{
  else if(k==='demo'){show(5);await sample(true)}
  else if(k==='sample')await sample()
  else if(k==='reset')show(current.id)
+ else if(k==='applyLedger'){
+  const name=val('applyLedger'),key=cap(val('findText'));need(key&&name,'Enter both a narration filter and a counter ledger.')
+  let count=0
+  for(const e of $$('[data-ledger]')){
+   const row=sources[0].grid[1+Number(e.dataset.ledger)]
+   if(!txt(e.value)&&cap(row[1]).includes(key)){e.value=row[4]=name;count++}
+  }
+  clearResult();progress(count+' blank ledger assignments filled. Check each row.')
+ }
  else if(k==='run')await run()
  else if(k==='prev'||k==='next'){page+=k==='prev'?-1:1;preview()}
  else if(k==='excel'){lock(true);try{download(await excel(output.tables),current.title+'.xlsx')}finally{lock(false)}}
